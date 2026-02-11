@@ -3,7 +3,7 @@
 # ============================================================================
 #
 #  Edit this file to configure cameras, detection, re-identification,
-#  and publish settings.  Run with:
+#  analytics tasks, and publish settings.  Run with:
 #
 #    python3 run.py                        # uses this file (config.yaml)
 #    python3 run.py --config my_setup.yaml # custom config path
@@ -49,6 +49,38 @@ profile:
   max_body_images_per_person: 50
 
 # ---------------------------------------------------------------------------
+#  Analytics Tasks  (GStreamer tee-based stream splitting)
+#
+#  Each enabled task gets its own copy of every frame via a GStreamer `tee`
+#  element.  The decoded video stream is split into N branches — one per
+#  enabled task — each with its own queue + appsink.  Tasks run in parallel
+#  threads, so expensive operations on one branch don't block others.
+#
+#  Available tasks:
+#    person_reid       — Re-identify persons across cameras (uses reid config)
+#    object_detection  — Multi-class COCO object detection
+#    dwell_detection   — Dwell-time alerting for people in zones
+# ---------------------------------------------------------------------------
+analytics:
+
+  person_reid:
+    enabled: true
+    # (uses 'detection' and 'reid' sections above)
+
+  object_detection:
+    enabled: false            # set to true to enable multi-class detection
+    model: yolov8m.pt
+    classes: []               # empty = all 80 COCO classes; e.g. [0,39,56] = person, bottle, chair
+    confidence_threshold: 0.50
+
+  dwell_detection:
+    enabled: false            # set to true to enable dwell-time alerting
+    model: yolov8m.pt
+    confidence_threshold: 0.50
+    dwell_threshold_seconds: 30     # alert if a person stays longer than this
+    max_disappeared_frames: 90      # frames before losing a tracked centroid
+
+# ---------------------------------------------------------------------------
 #  Cameras
 #
 #  Supported types:
@@ -61,6 +93,10 @@ profile:
 #
 #  Each camera runs in its own thread; the Re-ID gallery is shared across
 #  all cameras so person_1 on camera A is the same person_1 on camera B.
+#
+#  Per-camera task overrides: add a `tasks` list to only run specific tasks
+#  on this camera (otherwise all globally-enabled tasks run).  Example:
+#    tasks: ["person_reid", "dwell_detection"]
 # ---------------------------------------------------------------------------
 cameras:
 
@@ -72,6 +108,7 @@ cameras:
     height: 480
     fps: 30
     enabled: true
+    # tasks: ["person_reid"]     # uncomment to restrict this camera to specific tasks
 
   # ---- Examples (uncomment to use) ----
 
@@ -83,6 +120,7 @@ cameras:
   #   height: 1080
   #   fps: 30
   #   enabled: true
+  #   tasks: ["person_reid", "object_detection", "dwell_detection"]
 
   # - id: cam_checkout
   #   name: "Checkout Counter"

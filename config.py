@@ -32,6 +32,7 @@ class CameraConfig:
     height: int = 480
     fps: int = 30
     enabled: bool = True
+    tasks: list[str] = field(default_factory=list)  # empty = all enabled tasks
 
 
 @dataclass
@@ -61,6 +62,39 @@ class ProfileConfig:
     max_body_images_per_person: int = 50
 
 
+# --- Analytics task configs ------------------------------------------------
+
+@dataclass
+class PersonReIDTaskConfig:
+    enabled: bool = True
+
+
+@dataclass
+class ObjectDetectionTaskConfig:
+    enabled: bool = False
+    model: str = "yolov8m.pt"
+    classes: list[int] = field(default_factory=list)
+    confidence_threshold: float = 0.50
+
+
+@dataclass
+class DwellDetectionTaskConfig:
+    enabled: bool = False
+    model: str = "yolov8m.pt"
+    confidence_threshold: float = 0.50
+    dwell_threshold_seconds: float = 30.0
+    max_disappeared_frames: int = 90
+
+
+@dataclass
+class AnalyticsConfig:
+    person_reid: PersonReIDTaskConfig = field(default_factory=PersonReIDTaskConfig)
+    object_detection: ObjectDetectionTaskConfig = field(default_factory=ObjectDetectionTaskConfig)
+    dwell_detection: DwellDetectionTaskConfig = field(default_factory=DwellDetectionTaskConfig)
+
+
+# --- Top-level pipeline config ---------------------------------------------
+
 @dataclass
 class PipelineConfig:
     backend: str = "gst"
@@ -69,6 +103,7 @@ class PipelineConfig:
     detection: DetectionConfig = field(default_factory=DetectionConfig)
     reid: ReIDConfig = field(default_factory=ReIDConfig)
     profile: ProfileConfig = field(default_factory=ProfileConfig)
+    analytics: AnalyticsConfig = field(default_factory=AnalyticsConfig)
     cameras: list[CameraConfig] = field(default_factory=list)
 
 
@@ -99,6 +134,18 @@ def load_config(path: str = "config.yaml") -> PipelineConfig:
     reid = _merge(ReIDConfig, raw.get("reid"))
     profile = _merge(ProfileConfig, raw.get("profile"))
 
+    # --- analytics tasks ---
+    analytics_raw = raw.get("analytics", {})
+    person_reid_task = _merge(PersonReIDTaskConfig, analytics_raw.get("person_reid"))
+    objdet_task = _merge(ObjectDetectionTaskConfig, analytics_raw.get("object_detection"))
+    dwell_task = _merge(DwellDetectionTaskConfig, analytics_raw.get("dwell_detection"))
+    analytics = AnalyticsConfig(
+        person_reid=person_reid_task,
+        object_detection=objdet_task,
+        dwell_detection=dwell_task,
+    )
+
+    # --- cameras ---
     cameras = []
     for cam in raw.get("cameras", []):
         c = _merge(CameraConfig, cam)
@@ -115,5 +162,6 @@ def load_config(path: str = "config.yaml") -> PipelineConfig:
         detection=detection,
         reid=reid,
         profile=profile,
+        analytics=analytics,
         cameras=cameras,
     )

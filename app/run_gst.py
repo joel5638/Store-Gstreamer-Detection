@@ -1,14 +1,26 @@
 """
-Run store person re-ID on a single camera using GStreamer (appsink -> Python).
+Run store person re-ID on a single camera using GStreamer tee-based stream
+splitting — each analytics task pulls frames from its own appsink branch.
 
-Called once per camera; shared gallery / profiles / counter are passed in so
-multiple cameras can re-identify the same person across views.
+Pipeline architecture (example with 3 tasks):
+
+    source → decode → videoconvert → tee name=t
+        t. → queue → appsink (sink_person_reid)        → Thread A
+        t. → queue → appsink (sink_object_detection)    → Thread B
+        t. → queue → appsink (sink_dwell_detection)     → Thread C
+
+Each task thread pulls frames independently.  A slow task on one branch
+cannot block the others thanks to per-branch ``queue`` elements with
+``leaky=downstream``.
+
+The display loop runs on the camera thread and composites overlays from
+all tasks onto the latest frame produced by the first task.
 """
 
-import math
 import sys
 import time
 import threading
+from typing import Any
 
 import cv2
 import numpy as np
@@ -23,20 +35,14 @@ except Exception as e:
     sys.exit(1)
 
 from config import PipelineConfig, CameraConfig
-from pipeline.gst_builder import build_gst_pipeline
-from detection.detector import PersonDetector
-from reid.features import FeatureExtractor
-from reid.gallery import ReIDGallery
-from reid.similarity import cosine_similarity_matrix
-from reid.topk import retrieve_top_k
-from store_profile.visiting_profile import ProfileStore
-from metadata.schema import build_metadata
-from publish.redis_publisher import RedisPublisher
+from pipeline.gst_builder import build_tee_pipeline
+from analytics.base import BaseAnalytics
 
 
 # ---- helpers --------------------------------------------------------------
 
 def sample_to_bgr(sample) -> np.ndarray | None:
+    """Convert a GstSample to a BGR numpy array."""
     buf = sample.get_buffer()
     caps = sample.get_caps()
     h = caps.get_structure(0).get_value("height")
@@ -50,231 +56,217 @@ def sample_to_bgr(sample) -> np.ndarray | None:
     return out
 
 
-def _occlusion_level(box, other_boxes, frame_area) -> float:
-    x1, y1, x2, y2 = box
-    area = (x2 - x1) * (y2 - y1)
-    if area <= 0:
-        return 1.0
-    overlap = 0.0
-    for o in other_boxes:
-        ox1, oy1, ox2, oy2 = o[0], o[1], o[2], o[3]
-        ix1, iy1 = max(x1, ox1), max(y1, oy1)
-        ix2, iy2 = min(x2, ox2), min(y2, oy2)
-        if ix2 > ix1 and iy2 > iy1:
-            overlap += (ix2 - ix1) * (iy2 - iy1)
-    return min(1.0, overlap / area)
+# ---- per-task thread function ---------------------------------------------
 
-
-# ---- per-camera colours --------------------------------------------------
-
-COLORS = [
-    (0, 255, 0), (255, 0, 0), (0, 0, 255), (255, 255, 0),
-    (255, 0, 255), (0, 255, 255), (128, 255, 0), (255, 128, 0),
-    (0, 128, 255), (128, 0, 255), (255, 0, 128), (0, 255, 128),
-]
-
-
-# ---- main loop for ONE camera --------------------------------------------
-
-def run_camera(
-    config: PipelineConfig,
-    cam: CameraConfig,
-    detector: PersonDetector,
-    feature_extractor: FeatureExtractor,
-    gallery: ReIDGallery,
-    gallery_lock: threading.Lock,
-    profiles: ProfileStore,
-    publisher: RedisPublisher,
-    person_counter: list[int],
-    counter_lock: threading.Lock,
+def _task_loop(
+    task: BaseAnalytics,
+    appsink,
+    camera_id: str,
     stop_event: threading.Event,
+    shared: dict,
+    shared_lock: threading.Lock,
+    is_primary: bool,
+    tag: str,
 ):
-    """Process one camera. Designed to run in its own thread."""
+    """
+    Pull frames from *appsink* and run ``task.process_frame`` in a loop.
 
-    tag = f"[{cam.id}]"
-    pipeline_str = build_gst_pipeline(cam)
-    print(f"{tag} GStreamer: {pipeline_str}", flush=True)
-
-    Gst.init(None)
-    pipeline = Gst.parse_launch(pipeline_str)
-    appsink = pipeline.get_by_name("sink")
-    appsink.set_property("emit-signals", True)
-
-    pipeline.set_state(Gst.State.PLAYING)
-    win_name = f"Re-ID — {cam.name} ({cam.id})"
-    print(f"{tag} Playing — press 'q' in any video window or Ctrl+C to stop", flush=True)
-
+    If *is_primary* is True, also store the latest frame for display
+    compositing (only the first task does this to avoid redundant copies).
+    """
     frame_index = 0
-    last_pose: dict[str, tuple[float, float, float]] = {}
-    id_color_map: dict[str, tuple[int, int, int]] = {}
     fps_timer = time.time()
     fps_count = 0
     fps_display = 0.0
 
-    def _make_person_id() -> str:
-        with counter_lock:
-            pid = f"person_{person_counter[0]}"
-            person_counter[0] += 1
-        return pid
+    while not stop_event.is_set():
+        sample = appsink.emit("try-pull-sample", Gst.SECOND)
+        if sample is None:
+            # check for EOS / errors
+            continue
+
+        frame = sample_to_bgr(sample)
+        if frame is None:
+            continue
+
+        ts = time.time()
+        idx = frame_index
+        frame_index += 1
+
+        fps_count += 1
+        elapsed = ts - fps_timer
+        if elapsed >= 1.0:
+            fps_display = fps_count / elapsed
+            fps_count = 0
+            fps_timer = ts
+
+        result = task.process_frame(frame, idx, ts, camera_id)
+
+        with shared_lock:
+            shared[f"result_{task.name}"] = result
+            shared[f"fps_{task.name}"] = fps_display
+            if is_primary:
+                shared["display_frame"] = frame
+
+        if idx % 90 == 0:
+            print(f"{tag} [{task.name}] frame {idx}  FPS: {fps_display:.1f}", flush=True)
+
+    print(f"{tag} [{task.name}] thread exiting", flush=True)
+
+
+# ---- main camera function -------------------------------------------------
+
+def run_camera(
+    config: PipelineConfig,
+    cam: CameraConfig,
+    tasks: list[BaseAnalytics],
+    task_names: list[str],
+    stop_event: threading.Event,
+):
+    """
+    Build a tee-split GStreamer pipeline for *cam*, spawn one thread per
+    analytics task, and run the display compositing loop (OpenCV windows
+    require the thread that created them).
+    """
+    tag = f"[{cam.id}]"
+
+    # --- build tee pipeline ---
+    pipeline_str = build_tee_pipeline(cam, task_names)
+    print(f"{tag} GStreamer tee pipeline:", flush=True)
+    print(f"  {pipeline_str}", flush=True)
+
+    Gst.init(None)
+    pipeline = Gst.parse_launch(pipeline_str)
+
+    # grab per-task appsinks
+    appsinks: dict[str, Any] = {}
+    for tname in task_names:
+        sink = pipeline.get_by_name(f"sink_{tname}")
+        if sink is None:
+            print(f"{tag} ERROR: appsink 'sink_{tname}' not found in pipeline", flush=True)
+            return
+        sink.set_property("emit-signals", True)
+        appsinks[tname] = sink
+
+    pipeline.set_state(Gst.State.PLAYING)
+    win_name = f"Analytics — {cam.name} ({cam.id})"
+    print(f"{tag} Playing with {len(tasks)} task(s): {task_names}", flush=True)
+    print(f"{tag} Press 'q' in video window or Ctrl+C to stop", flush=True)
+
+    # shared state for cross-thread result + frame exchange
+    shared: dict[str, Any] = {}
+    shared_lock = threading.Lock()
+
+    # --- start per-task threads ---
+    task_threads: list[threading.Thread] = []
+    for i, (task_obj, tname) in enumerate(zip(tasks, task_names)):
+        t = threading.Thread(
+            target=_task_loop,
+            kwargs=dict(
+                task=task_obj,
+                appsink=appsinks[tname],
+                camera_id=cam.id,
+                stop_event=stop_event,
+                shared=shared,
+                shared_lock=shared_lock,
+                is_primary=(i == 0),   # first task shares display frames
+                tag=tag,
+            ),
+            daemon=True,
+            name=f"{cam.id}-{tname}",
+        )
+        task_threads.append(t)
+        t.start()
+
+    # --- display / wait loop (current thread) ---
+    fps_timer = time.time()
+    fps_count = 0
+    fps_display = 0.0
 
     try:
         while not stop_event.is_set():
-            sample = appsink.emit("try-pull-sample", Gst.SECOND)
-            if sample is None:
-                bus = pipeline.get_bus()
-                msg = bus.pop_filtered(Gst.MessageType.ERROR | Gst.MessageType.EOS)
-                if msg:
-                    if msg.type == Gst.MessageType.ERROR:
-                        err, _ = msg.parse_error()
-                        print(f"{tag} GStreamer ERROR: {err.message}", flush=True)
-                    else:
-                        print(f"{tag} End of stream", flush=True)
+            if not config.display:
+                # headless mode — just wait for task threads
+                time.sleep(0.5)
+                if not any(t.is_alive() for t in task_threads):
                     break
                 continue
 
-            frame = sample_to_bgr(sample)
-            if frame is None:
+            time.sleep(0.03)  # ~30 fps display rate
+
+            with shared_lock:
+                display_frame = shared.get("display_frame")
+                snap = {k: v for k, v in shared.items() if k.startswith("result_")}
+
+            if display_frame is None:
                 continue
-
-            idx = frame_index
-            frame_index += 1
-            ts = time.time()
-            camera_id = cam.id
-
-            with gallery_lock:
-                gallery.set_frame(idx)
 
             # FPS
+            now = time.time()
             fps_count += 1
-            elapsed = ts - fps_timer
-            if elapsed >= 1.0:
-                fps_display = fps_count / elapsed
+            if now - fps_timer >= 1.0:
+                fps_display = fps_count / (now - fps_timer)
                 fps_count = 0
-                fps_timer = ts
+                fps_timer = now
 
-            display = frame.copy() if config.display else None
-            dets = detector.detect(frame)
+            display = display_frame.copy()
 
-            if idx % 30 == 0:
-                print(f"{tag} Frame {idx}: {len(dets)} person(s)  FPS: {fps_display:.1f}", flush=True)
-
-            if len(dets) > 0:
-                # --- crop with padding ---
-                crops = []
-                for row in dets:
-                    x1, y1, x2, y2 = int(row[0]), int(row[1]), int(row[2]), int(row[3])
-                    bw, bh = x2 - x1, y2 - y1
-                    pad_x, pad_y = int(bw * 0.1), int(bh * 0.05)
-                    x1p = max(0, x1 - pad_x)
-                    y1p = max(0, y1 - pad_y)
-                    x2p = min(frame.shape[1], x2 + pad_x)
-                    y2p = min(frame.shape[0], y2 + pad_y)
-                    crop = frame[y1p:y2p, x1p:x2p]
-                    if crop.size == 0:
-                        crop = np.zeros((config.reid.crop_height, config.reid.crop_width, 3), dtype=np.uint8)
-                    crops.append(crop)
-
-                query_feats = feature_extractor.extract(crops)
-
-                with gallery_lock:
-                    gallery_ids, gallery_feats = gallery.get_all_gallery_features()
-
-                if gallery_feats.size > 0:
-                    sim = cosine_similarity_matrix(query_feats, gallery_feats)
-                    topk = retrieve_top_k(sim, config.reid.top_k, min_similarity=-1.0)
-                else:
-                    topk = [[] for _ in range(len(crops))]
-
-                claimed_ids: set[str] = set()
-                frame_area = frame.shape[0] * frame.shape[1]
-
-                for i, (crop, top_list) in enumerate(zip(crops, topk)):
-                    x1, y1, x2, y2 = int(dets[i][0]), int(dets[i][1]), int(dets[i][2]), int(dets[i][3])
-                    w, h = x2 - x1, y2 - y1
-                    cx, cy = x1 + w / 2.0, y1 + h / 2.0
-                    conf = float(dets[i][4]) if dets[i].shape[0] > 4 else 1.0
-
-                    # best unclaimed gallery match
-                    best_match = None
-                    for gidx, score in top_list:
-                        gid = gallery_ids[gidx]
-                        if gid not in claimed_ids:
-                            best_match = (gidx, gid, score)
-                            break
-
-                    if idx % 30 == 0 and best_match:
-                        print(f"{tag}   det[{i}] -> {best_match[1]} score={best_match[2]:.3f}", flush=True)
-
-                    from_gallery = best_match is not None and best_match[2] >= config.reid.similarity_threshold
-                    if from_gallery:
-                        person_id = best_match[1]
-                        reid_conf = float(best_match[2])
-                        claimed_ids.add(person_id)
-                    else:
-                        person_id = _make_person_id()
-                        reid_conf = 0.0
-
-                    with gallery_lock:
-                        gallery.add(person_id, query_feats[i], idx)
-
-                    profiles.update_seen(person_id, ts, camera_id, float(x1), float(y1), float(w), float(h))
-
-                    # velocity
-                    velocity = 0.0
-                    if person_id in last_pose:
-                        t0, cx0, cy0 = last_pose[person_id]
-                        dt = ts - t0
-                        if dt > 0:
-                            velocity = math.hypot(cx - cx0, cy - cy0) / dt
-                    last_pose[person_id] = (ts, cx, cy)
-
-                    other_boxes = [dets[j] for j in range(len(dets)) if j != i]
-                    occlusion = _occlusion_level((x1, y1, x2, y2), other_boxes, frame_area)
-
-                    meta = build_metadata(
-                        person_id=person_id, track_id=person_id,
-                        camera_id=camera_id, timestamp=ts,
-                        x=float(x1), y=float(y1), w=float(w), h=float(h),
-                        reid_feature_vector=query_feats[i].tolist(),
-                        confidence_score=conf, velocity=velocity,
-                        occlusion_level=occlusion, camera_transition_flag=from_gallery,
-                    )
-                    publisher.publish(meta)
-
-                    # --- draw ---
-                    if display is not None:
-                        if person_id not in id_color_map:
-                            id_color_map[person_id] = COLORS[len(id_color_map) % len(COLORS)]
-                        color = id_color_map[person_id]
-                        cv2.rectangle(display, (x1, y1), (x2, y2), color, 2)
-
-                        label = f"{person_id}"
-                        if from_gallery:
-                            label += f" re-ID:{reid_conf:.2f}"
-                        else:
-                            label += " NEW"
-
-                        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 1)
-                        cv2.rectangle(display, (x1, y1 - th - 8), (x1 + tw + 4, y1), color, -1)
-                        cv2.putText(display, label, (x1 + 2, y1 - 4),
-                                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1, cv2.LINE_AA)
+            # overlay each task's latest results
+            for task_obj in tasks:
+                res = snap.get(f"result_{task_obj.name}")
+                if res:
+                    task_obj.draw_overlay(display, res)
 
             # HUD
-            if display is not None:
-                hud = f"FPS: {fps_display:.1f} | Persons: {len(dets)} | Total IDs: {len(profiles.all_profiles())}"
-                cv2.putText(display, hud, (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2, cv2.LINE_AA)
-                cv2.putText(display, f"{cam.name}", (10, display.shape[0] - 12),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1, cv2.LINE_AA)
-                cv2.imshow(win_name, display)
-                key = cv2.waitKey(1) & 0xFF
-                if key == ord("q"):
-                    stop_event.set()
-                    break
+            active = sum(1 for t in task_threads if t.is_alive())
+            hud = f"Display FPS: {fps_display:.1f} | Active tasks: {active}/{len(tasks)}"
+            cv2.putText(display, hud, (10, 25),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2, cv2.LINE_AA)
+
+            # task status bar at bottom
+            y = display.shape[0] - 10
+            for i, tname in enumerate(task_names):
+                with shared_lock:
+                    tfps = shared.get(f"fps_{tname}", 0.0)
+                status = f"{tname}: {tfps:.0f}fps"
+                cv2.putText(display, status, (10 + i * 200, y),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.4, (200, 200, 200), 1, cv2.LINE_AA)
+
+            cv2.putText(display, cam.name, (10, 50),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.45, (180, 180, 180), 1, cv2.LINE_AA)
+
+            cv2.imshow(win_name, display)
+            key = cv2.waitKey(1) & 0xFF
+            if key == ord("q"):
+                stop_event.set()
+                break
+
+            # check for GStreamer errors
+            bus = pipeline.get_bus()
+            msg = bus.pop_filtered(Gst.MessageType.ERROR | Gst.MessageType.EOS)
+            if msg:
+                if msg.type == Gst.MessageType.ERROR:
+                    err, _ = msg.parse_error()
+                    print(f"{tag} GStreamer ERROR: {err.message}", flush=True)
+                else:
+                    print(f"{tag} End of stream", flush=True)
+                stop_event.set()
+                break
 
     except KeyboardInterrupt:
         stop_event.set()
 
+    # --- cleanup ---
+    stop_event.set()
+    for t in task_threads:
+        t.join(timeout=3)
     pipeline.set_state(Gst.State.NULL)
     if config.display:
         cv2.destroyWindow(win_name)
+
+    # print task summaries
+    for task_obj in tasks:
+        s = task_obj.summary()
+        if s:
+            print(f"{tag} {s}", flush=True)
     print(f"{tag} Stopped", flush=True)

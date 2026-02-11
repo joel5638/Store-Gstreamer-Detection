@@ -2,6 +2,10 @@
 """
 Store Person Re-ID — multi-camera pipeline entry-point.
 
+Uses GStreamer tee-based stream splitting: each camera's decoded video is
+fanned out to N analytics tasks (person_reid, object_detection,
+dwell_detection) running in parallel threads.
+
 Usage:
     python3 run.py                          # load config.yaml (default)
     python3 run.py --config my_setup.yaml   # custom config
@@ -18,15 +22,14 @@ from config import load_config, PipelineConfig, CameraConfig
 from detection.detector import PersonDetector
 from reid.features import FeatureExtractor
 from reid.gallery import ReIDGallery
-from reid.similarity import cosine_similarity_matrix
-from reid.topk import retrieve_top_k
 from store_profile.visiting_profile import ProfileStore
 from publish.redis_publisher import RedisPublisher
+from analytics.base import BaseAnalytics
 
 
 def parse_args() -> tuple[PipelineConfig, list[CameraConfig] | None]:
     """Parse CLI and load YAML config.  CLI flags override config.yaml."""
-    p = argparse.ArgumentParser(description="Store Person Re-ID (multi-camera)")
+    p = argparse.ArgumentParser(description="Store Person Re-ID (multi-camera, tee-split)")
     p.add_argument("--config", type=str, default="config.yaml", help="Path to YAML config file")
     p.add_argument("--camera", type=int, default=None, help="Quick-start: webcam device index (overrides config)")
     p.add_argument("--video", type=str, default=None, help="Quick-start: video file path (overrides config)")
@@ -55,6 +58,72 @@ def parse_args() -> tuple[PipelineConfig, list[CameraConfig] | None]:
     return cfg, override_cams
 
 
+def _resolve_tasks_for_camera(
+    cam: CameraConfig,
+    cfg: PipelineConfig,
+    # shared resources for person_reid task
+    detector: PersonDetector,
+    feature_extractor: FeatureExtractor,
+    gallery: ReIDGallery,
+    gallery_lock: threading.Lock,
+    profiles: ProfileStore,
+    publisher: RedisPublisher,
+    person_counter: list[int],
+    counter_lock: threading.Lock,
+) -> tuple[list[BaseAnalytics], list[str]]:
+    """
+    Build the list of analytics task instances for a given camera.
+
+    If the camera has a ``tasks`` list, only those tasks are created.
+    Otherwise all globally-enabled tasks are created.
+    """
+    from analytics.person_reid import PersonReIDTask
+    from analytics.object_detection import ObjectDetectionTask
+    from analytics.dwell_detection import DwellDetectionTask
+
+    acfg = cfg.analytics
+    wanted = set(cam.tasks) if cam.tasks else None  # None = all enabled
+
+    tasks: list[BaseAnalytics] = []
+    names: list[str] = []
+
+    # --- person_reid ---
+    if acfg.person_reid.enabled and (wanted is None or "person_reid" in wanted):
+        tasks.append(PersonReIDTask(
+            detector=detector,
+            feature_extractor=feature_extractor,
+            gallery=gallery,
+            gallery_lock=gallery_lock,
+            profiles=profiles,
+            publisher=publisher,
+            person_counter=person_counter,
+            counter_lock=counter_lock,
+            reid_cfg=cfg.reid,
+        ))
+        names.append("person_reid")
+
+    # --- object_detection ---
+    if acfg.object_detection.enabled and (wanted is None or "object_detection" in wanted):
+        tasks.append(ObjectDetectionTask(
+            model_path=acfg.object_detection.model,
+            classes=acfg.object_detection.classes or None,
+            confidence_threshold=acfg.object_detection.confidence_threshold,
+        ))
+        names.append("object_detection")
+
+    # --- dwell_detection ---
+    if acfg.dwell_detection.enabled and (wanted is None or "dwell_detection" in wanted):
+        tasks.append(DwellDetectionTask(
+            model_path=acfg.dwell_detection.model,
+            confidence_threshold=acfg.dwell_detection.confidence_threshold,
+            dwell_threshold_seconds=acfg.dwell_detection.dwell_threshold_seconds,
+            max_disappeared_frames=acfg.dwell_detection.max_disappeared_frames,
+        ))
+        names.append("dwell_detection")
+
+    return tasks, names
+
+
 def main():
     cfg, override_cams = parse_args()
     cameras = override_cams if override_cams else cfg.cameras
@@ -66,6 +135,21 @@ def main():
     print(f"[main] {len(cameras)} camera(s) configured", flush=True)
     for c in cameras:
         print(f"  {c.id:20s}  {c.type:8s}  {c.name}", flush=True)
+
+    # --- analytics summary ---
+    acfg = cfg.analytics
+    enabled_tasks = []
+    if acfg.person_reid.enabled:
+        enabled_tasks.append("person_reid")
+    if acfg.object_detection.enabled:
+        enabled_tasks.append("object_detection")
+    if acfg.dwell_detection.enabled:
+        enabled_tasks.append("dwell_detection")
+    print(f"[main] Globally enabled analytics tasks: {enabled_tasks}", flush=True)
+
+    if not enabled_tasks:
+        print("[main] ERROR: No analytics tasks enabled. Enable at least one in config.yaml.", flush=True)
+        sys.exit(1)
 
     # --- shared resources (thread-safe) ---
     print("[main] Loading YOLO detector...", flush=True)
@@ -87,7 +171,7 @@ def main():
     profiles = ProfileStore(max_body_images=cfg.profile.max_body_images_per_person)
     publisher = RedisPublisher(redis_url=cfg.redis_url or None)
 
-    person_counter = [1]          # shared across all cameras
+    person_counter = [1]
     counter_lock = threading.Lock()
     stop_event = threading.Event()
 
@@ -96,19 +180,23 @@ def main():
 
     threads: list[threading.Thread] = []
     for cam in cameras:
+        tasks, task_names = _resolve_tasks_for_camera(
+            cam, cfg, detector, fe, gallery, gallery_lock,
+            profiles, publisher, person_counter, counter_lock,
+        )
+        if not tasks:
+            print(f"[main] Skipping {cam.id} — no analytics tasks enabled for it", flush=True)
+            continue
+
+        print(f"[main] {cam.id} → tasks: {task_names}", flush=True)
+
         t = threading.Thread(
             target=run_camera,
             kwargs=dict(
                 config=cfg,
                 cam=cam,
-                detector=detector,
-                feature_extractor=fe,
-                gallery=gallery,
-                gallery_lock=gallery_lock,
-                profiles=profiles,
-                publisher=publisher,
-                person_counter=person_counter,
-                counter_lock=counter_lock,
+                tasks=tasks,
+                task_names=task_names,
                 stop_event=stop_event,
             ),
             daemon=True,

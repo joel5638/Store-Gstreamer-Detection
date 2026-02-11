@@ -1,6 +1,6 @@
 # Store Person Re-ID
 
-Real-time **person re-identification** pipeline for retail stores, factories, and warehouses. Detects people on camera feeds, extracts visual features, and maintains a consistent identity (`person_1`, `person_2`, ...) across multiple cameras and over time.
+Real-time **person re-identification** and multi-task video analytics pipeline for retail stores, factories, and warehouses. Uses **GStreamer tee-based stream splitting** to run multiple CV tasks (person re-ID, object detection, dwell detection) in parallel on each camera stream.
 
 ![Re-ID Pipeline](docs/images/reid-pipeline.png)
 
@@ -9,13 +9,14 @@ Real-time **person re-identification** pipeline for retail stores, factories, an
 ## What It Does
 
 1. **Ingests video** from any number of cameras (webcam, RTSP/IP, ONVIF, GigE Vision, USB, or video files)
-2. **Detects people** in each frame using YOLOv8
-3. **Crops and resizes** each detected person (128x256 with padding)
-4. **Extracts appearance features** (2048-d vector via ResNet50)
-5. **Matches against a shared gallery** using cosine similarity + exponential moving average (EMA)
-6. **Assigns a stable ID** (`person_1`, `person_2`, ...) that persists across frames and cameras
-7. **Builds visiting profiles** per person (enter/exit times, positions, camera trail)
-8. **Optionally publishes** metadata to Redis for fusion with WiFi/BLE/RFID telemetry
+2. **Splits each stream** using a GStreamer `tee` element — one branch per analytics task
+3. **Runs analytics tasks in parallel** — each task has its own thread pulling frames independently:
+   - **Person Re-ID**: Detects people (YOLOv8), extracts features (ResNet50), and maintains stable IDs across cameras
+   - **Object Detection**: Multi-class COCO detection (80 classes) for general scene understanding
+   - **Dwell Detection**: Tracks how long each person stays in-frame, alerts on loitering
+4. **Assigns stable IDs** (`person_1`, `person_2`, ...) that persist across frames and cameras
+5. **Builds visiting profiles** per person (enter/exit times, positions, camera trail)
+6. **Optionally publishes** metadata to Redis for fusion with WiFi/BLE/RFID telemetry
 
 ---
 
@@ -25,58 +26,84 @@ This project is the **video intelligence component** of a larger in-store analyt
 
 ![Store Architecture](docs/images/store-architecture.png)
 
-Multiple cameras feed into the Re-ID pipeline, which publishes JSON metadata to Redis. Other services (WiFi tracking, BLE beacons, RFID inventory, dwell detection) consume and fuse this data for a unified view of the store.
+Multiple cameras feed into the analytics pipeline, which publishes JSON metadata to Redis. Other services (WiFi tracking, BLE beacons, RFID inventory) consume and fuse this data for a unified view of the store.
 
-### Pipeline Flow
+### GStreamer Tee-Based Stream Splitting
+
+The core innovation is using GStreamer's `tee` element to **split a single decoded video stream** into multiple parallel branches, each feeding a different CV task:
+
+```
+                                    ┌── queue ── appsink ──→ [Thread A] Person Re-ID
+                                    │
+Camera → GStreamer decode → tee ────┼── queue ── appsink ──→ [Thread B] Object Detection
+         (v4l2src/rtspsrc)          │
+                                    └── queue ── appsink ──→ [Thread C] Dwell Detection
+```
+
+Each branch has its own `queue` element with `leaky=downstream`, ensuring a slow task cannot block faster ones. This architecture enables:
+
+- **Zero-copy fan-out**: GStreamer duplicates buffer references, not pixel data
+- **Independent frame rates**: Each task processes at its own speed
+- **Back-pressure isolation**: A slow task drops frames gracefully instead of stalling the pipeline
+- **Easy extensibility**: Add a new analytics task by creating a class and adding a tee branch
+
+### Full Pipeline Flow
 
 ```
 Camera 1 ─┐
-Camera 2 ─┤                    ┌──────────────┐
-Camera 3 ─┼── GStreamer ──────>│ YOLOv8       │
-  ...     │   (decode/scale)   │ Person       │
-Camera N ─┘                    │ Detection    │
-                               └──────┬───────┘
-                                      │ bounding boxes
-                                      ▼
-                               ┌──────────────┐
-                               │ Crop + Pad   │
-                               │ (128x256)    │
-                               └──────┬───────┘
-                                      │ person crops
-                                      ▼
-                               ┌──────────────┐
-                               │ ResNet50     │
-                               │ Feature      │
-                               │ Extraction   │
-                               │ (2048-d)     │
-                               └──────┬───────┘
-                                      │ feature vectors
-                                      ▼
-                        ┌─────────────────────────────┐
-                        │  Shared Re-ID Gallery       │
-                        │  ┌─────────────────────┐    │
-                        │  │ EMA Features per ID  │    │
-                        │  │ Cosine Similarity    │    │
-                        │  │ Top-K Matching       │    │
-                        │  └─────────────────────┘    │
-                        │  Assigns: person_1,         │
-                        │  person_2, ... across all   │
-                        │  cameras                    │
-                        └─────────────┬───────────────┘
-                                      │ person_id + metadata
-                                      ▼
-                        ┌─────────────────────────────┐
-                        │ Visiting Profiles            │
-                        │ (enter/exit, positions,      │
-                        │  camera trail, body images)  │
-                        └─────────────┬───────────────┘
-                                      │
-                                      ▼
-                        ┌─────────────────────────────┐
-                        │ Redis Publish (optional)     │
-                        │ channel: video:tracking      │
-                        │ JSON per person per frame    │
-                        └─────────────────────────────┘
+Camera 2 ─┤      ┌─────────────────────────────────────────────────────────┐
+Camera 3 ─┼──────│ GStreamer (per camera)                                  │
+  ...     │      │                                                         │
+Camera N ─┘      │  source → decode → videoconvert → videoscale → tee ──┐  │
+                 │                                                      │  │
+                 │    ┌── queue → appsink (sink_person_reid) ──────────►│  │
+                 │    │                                        Thread A │  │
+                 │    ├── queue → appsink (sink_object_detection) ────►│  │
+                 │    │                                        Thread B │  │
+                 │    └── queue → appsink (sink_dwell_detection) ─────►│  │
+                 │                                             Thread C │  │
+                 └─────────────────────────────────────────────────────┘  │
+                                                                          │
+                 ┌────────────────────────────────────────────────────────┘
+                 ▼
+    ┌─────────────────────────────────────┐
+    │  Person Re-ID Task                  │
+    │  ┌─────────────────────────────┐    │
+    │  │ YOLOv8 → Crop → ResNet50   │    │
+    │  │ → Gallery Match → person_N  │    │
+    │  └─────────────────────────────┘    │
+    │  ┌─────────────────────────────┐    │
+    │  │ Shared Gallery (EMA)        │    │
+    │  │ Cross-camera identity       │    │
+    │  └─────────────────────────────┘    │
+    └────────────┬────────────────────────┘
+                 │
+    ┌────────────┼──────────────────────────┐
+    │            ▼                          │
+    │  Object Detection Task               │
+    │  80 COCO classes per frame            │
+    └────────────┬──────────────────────────┘
+                 │
+    ┌────────────┼──────────────────────────┐
+    │            ▼                          │
+    │  Dwell Detection Task                │
+    │  Centroid tracking → time-in-zone    │
+    │  Alert on loitering (configurable)    │
+    └────────────┬──────────────────────────┘
+                 │
+                 ▼
+    ┌─────────────────────────────┐
+    │ Visiting Profiles            │
+    │ (enter/exit, positions,      │
+    │  camera trail, body images)  │
+    └─────────────┬───────────────┘
+                  │
+                  ▼
+    ┌─────────────────────────────┐
+    │ Redis Publish (optional)     │
+    │ channel: video:tracking      │
+    │ JSON per person per frame    │
+    └─────────────────────────────┘
 ```
 
 ### Per-Frame JSON Metadata
@@ -109,8 +136,15 @@ store-person-reid/
 ├── requirements.txt
 │
 ├── app/
-│   ├── run_gst.py                  # Per-camera GStreamer processing loop
+│   ├── run_gst.py                  # Per-camera tee pipeline + display compositor
 │   └── run_deepstream.py           # NVIDIA DeepStream backend (stub)
+│
+├── analytics/                      # ★ Pluggable analytics tasks (tee branches)
+│   ├── __init__.py                 #   Task registry
+│   ├── base.py                     #   BaseAnalytics abstract class
+│   ├── person_reid.py              #   Person Re-ID (YOLOv8 + ResNet50 + gallery)
+│   ├── object_detection.py         #   Multi-class COCO object detection
+│   └── dwell_detection.py          #   Dwell-time alerting (centroid tracker)
 │
 ├── detection/
 │   └── detector.py                 # YOLOv8 person detector
@@ -131,7 +165,7 @@ store-person-reid/
 │   └── redis_publisher.py          # Redis pub/sub publisher
 │
 ├── pipeline/
-│   └── gst_builder.py              # GStreamer pipeline builder (all camera types)
+│   └── gst_builder.py              # GStreamer tee pipeline builder (all camera types)
 │
 └── docs/
     ├── images/
@@ -220,6 +254,42 @@ cameras:
     enabled: true
 ```
 
+### Analytics Tasks (Tee Stream Splitting)
+
+Enable or disable tasks in the `analytics` section of `config.yaml`. Each enabled task gets its own GStreamer tee branch:
+
+```yaml
+analytics:
+  person_reid:
+    enabled: true       # Re-ID with stable person_N IDs
+
+  object_detection:
+    enabled: true       # Multi-class COCO detection
+    model: yolov8m.pt
+    classes: []          # empty = all 80 classes; [0,39,56] = person, bottle, chair
+    confidence_threshold: 0.50
+
+  dwell_detection:
+    enabled: true       # Alert when someone lingers > threshold
+    dwell_threshold_seconds: 30
+    max_disappeared_frames: 90
+```
+
+Per-camera task overrides restrict which tasks run on a specific camera:
+
+```yaml
+cameras:
+  - id: cam_entrance
+    type: webcam
+    device: 0
+    tasks: ["person_reid"]                         # only Re-ID on this camera
+
+  - id: cam_checkout
+    type: rtsp
+    url: "rtsp://..."
+    tasks: ["person_reid", "dwell_detection"]      # Re-ID + dwell on this camera
+```
+
 ### Re-ID Hyperparameters
 
 | Parameter               | Default | Description                                                          |
@@ -273,6 +343,21 @@ redis-cli SUBSCRIBE video:tracking
 python3 run.py --redis-url redis://localhost:6379
 ```
 
+### Multi-Task Analytics (tee splitting)
+
+```bash
+# Enable all 3 tasks in config.yaml, then:
+python3 run.py
+
+# The pipeline will show:
+# [camera0] GStreamer tee pipeline:
+#   v4l2src ... ! tee name=t
+#     t. ! queue ... ! appsink name=sink_person_reid
+#     t. ! queue ... ! appsink name=sink_object_detection
+#     t. ! queue ... ! appsink name=sink_dwell_detection
+# [camera0] Playing with 3 task(s): ['person_reid', 'object_detection', 'dwell_detection']
+```
+
 ### Headless mode (no video windows)
 
 ```bash
@@ -320,6 +405,39 @@ Total unique persons: 3
 ### Redis (optional)
 
 Each person × frame produces a JSON message on the `video:tracking` channel with bounding box, Re-ID feature vector, velocity, occlusion level, and camera transition flag.
+
+---
+
+## Adding Custom Analytics Tasks
+
+The architecture is designed to be extensible. To add a new CV task:
+
+1. **Create a class** in `analytics/` that inherits from `BaseAnalytics`:
+
+```python
+# analytics/my_custom_task.py
+from analytics.base import BaseAnalytics
+
+class MyCustomTask(BaseAnalytics):
+    name = "my_custom_task"
+
+    def process_frame(self, frame, frame_index, timestamp, camera_id):
+        # Your CV logic here — runs in its own thread
+        return {"results": [...]}
+
+    def draw_overlay(self, display, result):
+        # Optional: draw on the display frame
+        pass
+
+    def summary(self):
+        return "my_custom_task: done"
+```
+
+2. **Register it** in `analytics/__init__.py`
+3. **Add config** in `config.yaml` under `analytics:`
+4. **Wire it up** in `run.py` inside `_resolve_tasks_for_camera()`
+
+The GStreamer tee will automatically add a new branch for it.
 
 ---
 
