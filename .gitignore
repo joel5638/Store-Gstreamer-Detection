@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.pt
+*.onnx
+.env
+*.egg-info/
+dist/
+build/
+.idea/
+.vscode/
+*.mp4
+*.avi
