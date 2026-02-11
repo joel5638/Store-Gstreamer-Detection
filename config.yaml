@@ -1,0 +1,118 @@
+# ============================================================================
+#  Store Person Re-ID — Pipeline Configuration
+# ============================================================================
+#
+#  Edit this file to configure cameras, detection, re-identification,
+#  and publish settings.  Run with:
+#
+#    python3 run.py                        # uses this file (config.yaml)
+#    python3 run.py --config my_setup.yaml # custom config path
+#
+# ============================================================================
+
+# ---------------------------------------------------------------------------
+#  Pipeline
+# ---------------------------------------------------------------------------
+pipeline:
+  backend: gst            # "gst" (GStreamer) or "deepstream" (NVIDIA DeepStream)
+  display: true           # open a live video window per camera
+  redis_url: ""           # e.g. "redis://localhost:6379" — leave empty to skip
+
+# ---------------------------------------------------------------------------
+#  Person Detection (YOLOv8)
+# ---------------------------------------------------------------------------
+detection:
+  model: yolov8m.pt       # ultralytics model name or path to .pt file
+  confidence_threshold: 0.65
+  person_class_id: 0      # COCO class 0 = person
+  min_box_area: 3000      # ignore bounding boxes smaller than this (pixels²)
+
+# ---------------------------------------------------------------------------
+#  Person Re-Identification
+# ---------------------------------------------------------------------------
+reid:
+  feature_dim: 2048                 # ResNet50 output dimension (do not change)
+  crop_height: 256                  # person crop fed into feature extractor
+  crop_width: 128
+  top_k: 5                         # compare each detection against top-K gallery entries
+  similarity_threshold: 0.55       # cosine similarity floor for a positive re-ID match
+  gallery_max_age_frames: 9000     # frames before an unseen person is evicted (~5 min @ 30 fps)
+  gallery_max_features: 30         # recent feature vectors kept per person
+  ema_alpha: 0.3                   # exponential moving average weight (0 = ignore new, 1 = only new)
+
+# ---------------------------------------------------------------------------
+#  Visiting Profile
+# ---------------------------------------------------------------------------
+profile:
+  output_dir: profiles
+  save_crops: true
+  max_body_images_per_person: 50
+
+# ---------------------------------------------------------------------------
+#  Cameras
+#
+#  Supported types:
+#    webcam   — USB / built-in laptop camera  (device index: 0, 1, …)
+#    rtsp     — IP camera RTSP stream         (url: rtsp://…)
+#    video    — pre-recorded file              (path: /path/to/file.mp4)
+#    usb      — USB industrial camera via V4L2 (device index)
+#    onvif    — ONVIF IP camera RTSP stream    (url: rtsp://…)
+#    gige     — GigE Vision camera via aravis  (device_id: "…")
+#
+#  Each camera runs in its own thread; the Re-ID gallery is shared across
+#  all cameras so person_1 on camera A is the same person_1 on camera B.
+# ---------------------------------------------------------------------------
+cameras:
+
+  - id: cam_entrance
+    name: "Store Entrance"
+    type: webcam
+    device: 0
+    width: 640
+    height: 480
+    fps: 30
+    enabled: true
+
+  # ---- Examples (uncomment to use) ----
+
+  # - id: cam_aisle1
+  #   name: "Aisle 1 — Overhead"
+  #   type: rtsp
+  #   url: "rtsp://admin:password@192.168.1.100:554/stream1"
+  #   width: 1920
+  #   height: 1080
+  #   fps: 30
+  #   enabled: true
+
+  # - id: cam_checkout
+  #   name: "Checkout Counter"
+  #   type: rtsp
+  #   url: "rtsp://admin:password@192.168.1.101:554/Streaming/Channels/101"
+  #   width: 1920
+  #   height: 1080
+  #   fps: 25
+  #   enabled: true
+
+  # - id: cam_warehouse
+  #   name: "Warehouse — ONVIF Camera"
+  #   type: onvif
+  #   url: "rtsp://operator:onvif123@10.0.0.50:554/profile_1"
+  #   width: 1280
+  #   height: 720
+  #   fps: 15
+  #   enabled: false
+
+  # - id: cam_factory_line
+  #   name: "Factory Line — GigE Vision"
+  #   type: gige
+  #   device_id: "Allied Vision-Mako G-040B-12345"
+  #   width: 728
+  #   height: 544
+  #   fps: 20
+  #   enabled: false
+
+  # - id: cam_recording
+  #   name: "Recorded Test Video"
+  #   type: video
+  #   path: "/data/recordings/store_2024-01-15.mp4"
+  #   enabled: false

@@ -1,18 +1,24 @@
-"""Person detection: returns (x, y, w, h) per person."""
+"""Person detection using YOLOv8 — returns bounding boxes per person."""
 
 import numpy as np
 from ultralytics import YOLO
 
 
 class PersonDetector:
-    def __init__(self, confidence: float = 0.6, min_box_area: int = 2000, person_class_id: int = 0):
+    def __init__(
+        self,
+        model_path: str = "yolov8m.pt",
+        confidence: float = 0.65,
+        min_box_area: int = 3000,
+        person_class_id: int = 0,
+    ):
         self.confidence = confidence
         self.min_box_area = min_box_area
         self.person_class_id = person_class_id
-        self.model = YOLO("yolov8m.pt")
+        self.model = YOLO(model_path)
 
     def detect(self, frame: np.ndarray) -> np.ndarray:
-        """Returns (N, 5) [x1, y1, x2, y2, conf]. Convert to (x,y,w,h) as x1,y1,x2-x1,y2-y1."""
+        """Returns (N, 5) array of [x1, y1, x2, y2, conf]."""
         results = self.model(
             frame,
             conf=self.confidence,

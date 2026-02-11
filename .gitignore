@@ -8,5 +8,7 @@ dist/
 build/
 .idea/
 .vscode/
+.cursor/
 *.mp4
 *.avi
+profiles/
